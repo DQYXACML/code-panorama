@@ -1,9 +1,13 @@
 import { useState, useCallback, useMemo, useRef } from 'react';
 import axios from 'axios';
-import { GraphData, LogEntry, AgentStatus, GraphNode, GraphEdge, GraphModule, AiUsageStats } from '../types';
+import { GraphData, LogEntry, AgentStatus, GraphNode, GraphEdge, GraphModule, AiUsageStats, AnalysisScope } from '../types';
 
 type DrillFlag = -1 | 0 | 1;
 type SourceType = 'github' | 'local';
+type AnalyzeRepoOptions = {
+  scope?: AnalysisScope;
+  selectedFiles?: string[];
+};
 
 type AgentSettings = {
   llmBaseUrl?: string;
@@ -104,6 +108,8 @@ type PanoramaDocState = {
     repoName: string;
     language: string;
     generatedAt: string;
+    analysisScope?: AnalysisScope;
+    selectedFiles?: string[];
   };
   summary: string;
   allFiles: string[];
@@ -136,6 +142,11 @@ const CODE_EXTENSIONS = [
   '.asm', '.s', '.v', '.vhdl', '.clj', '.cljs', '.ex', '.exs', '.erl'
 ];
 
+function isCodeFilePath(file: string) {
+  const lower = String(file || '').toLowerCase();
+  return CODE_EXTENSIONS.some(ext => lower.endsWith(ext));
+}
+
 const MODULE_COLORS = ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#84cc16'];
 
 function getEnvInt(name: string, fallback: number, min: number, max: number, aliases: string[] = []) {
@@ -167,9 +178,11 @@ const IMPORTANCE_PRIORITY: Record<GraphNode['importance'], number> = {
   low: 1,
 }
 
-const INITIAL_GRAPH = (repoName: string): GraphData => ({
+const INITIAL_GRAPH = (repoName: string, analysisScope: AnalysisScope = 'project', selectedFiles: string[] = []): GraphData => ({
   repoName,
   repoUrl: '',
+  analysisScope,
+  selectedFiles,
   project: {
     language: 'Unknown',
     techStack: [],
@@ -311,6 +324,60 @@ function detectHttpEndpointFromLocatedFunction(params: {
   }
 
   return {};
+}
+
+function detectLanguageFromPaths(paths: string[]) {
+  const score: Record<string, number> = {};
+  const byExt: Record<string, string> = {
+    ts: 'TypeScript',
+    tsx: 'TypeScript',
+    js: 'JavaScript',
+    jsx: 'JavaScript',
+    py: 'Python',
+    java: 'Java',
+    go: 'Go',
+    rs: 'Rust',
+    cpp: 'C++',
+    cc: 'C++',
+    cxx: 'C++',
+    hpp: 'C++',
+    c: 'C',
+    cs: 'C#',
+    php: 'PHP',
+    rb: 'Ruby',
+    swift: 'Swift',
+    kt: 'Kotlin',
+  };
+
+  for (const file of paths) {
+    const ext = String(file || '').split('.').pop()?.toLowerCase() || '';
+    const language = byExt[ext];
+    if (!language) continue;
+    score[language] = (score[language] || 0) + 1;
+  }
+
+  return Object.entries(score).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Unknown';
+}
+
+function buildScopedFilePayload(files: string[], contentMap: Record<string, string>) {
+  const maxTotal = 80_000;
+  const maxPerFile = Math.max(4000, Math.floor(maxTotal / Math.max(1, files.length)));
+  let used = 0;
+
+  return files.map((file) => {
+    const content = String(contentMap[file] || '');
+    const remaining = Math.max(1200, maxTotal - used);
+    const limit = Math.min(maxPerFile, remaining);
+    const snippet = content.length > limit
+      ? `${content.slice(0, limit)}\n\n// ... 文件内容已截断，原始长度 ${content.length} 字符 ...`
+      : content;
+    used += snippet.length;
+    return {
+      file,
+      lineCount: content ? content.split(/\r?\n/).length : 0,
+      content: snippet,
+    };
+  });
 }
 
 function buildEntryVerifyContentByLines(content: string) {
@@ -599,6 +666,32 @@ function findFunctionLineNumber(content: string, fn: string) {
   return undefined;
 }
 
+function findSymbolLineNumber(content: string, symbol: string) {
+  const functionLine = findFunctionLineNumber(content, symbol);
+  if (functionLine) return functionLine;
+
+  const rawName = String(symbol || '').trim().replace(/\(\s*\)$/, '');
+  const names = functionNameCandidates(rawName);
+  const lines = String(content || '').split('\n');
+
+  for (const name of names) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regexes = [
+      new RegExp(`\\bclass\\s+${escaped}\\b`),
+      new RegExp(`\\binterface\\s+${escaped}\\b`),
+      new RegExp(`\\btype\\s+${escaped}\\b`),
+      new RegExp(`\\benum\\s+${escaped}\\b`),
+    ];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (regexes.some((re) => re.test(lines[i]))) {
+        return i + 1;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 function drillLog(message: string) {
   return `【下钻】${message}`;
 }
@@ -612,6 +705,10 @@ function buildPanoramaMarkdown(doc: PanoramaDocState) {
     `- 项目名称: ${doc.metadata.repoName}`,
     `- 编程语言: ${doc.metadata.language || 'Unknown'}`,
     `- 生成时间: ${doc.metadata.generatedAt}`,
+    `- 分析范围: ${doc.metadata.analysisScope === 'files' ? '选中文件' : '完整项目'}`,
+    ...(doc.metadata.analysisScope === 'files'
+      ? [`- 已选文件数: ${doc.metadata.selectedFiles?.length || doc.allFiles.length}`]
+      : []),
     '',
     '## 2. 项目概要信息',
     doc.summary || '待分析补充',
@@ -1096,10 +1193,13 @@ export function useGithubAgent(settings?: AgentSettings) {
     const allFiles = Array.isArray(importedData.allFiles)
       ? importedData.allFiles.map((file) => sanitizeFilePath(file)).filter(Boolean)
       : [];
+    const analysisScope: AnalysisScope = importedData.analysisScope === 'files' ? 'files' : 'project';
+    const selectedFiles = Array.isArray(importedData.selectedFiles)
+      ? importedData.selectedFiles.map((file) => sanitizeFilePath(file)).filter(Boolean)
+      : (analysisScope === 'files' ? allFiles : []);
     projectFileSetRef.current = new Set(allFiles);
     const codeFiles = allFiles.filter((f: string) => {
-      const lower = String(f || '').toLowerCase();
-      return CODE_EXTENSIONS.some(ext => lower.endsWith(ext));
+      return isCodeFilePath(f);
     });
     const records = Array.isArray(importedData.callChainRecords) ? importedData.callChainRecords : [];
     sourceTypeRef.current = /^https?:\/\//i.test(url) ? 'github' : 'local';
@@ -1109,6 +1209,8 @@ export function useGithubAgent(settings?: AgentSettings) {
       ...importedData,
       repoName,
       repoUrl: url,
+      analysisScope,
+      selectedFiles,
       allFiles,
       callChainRecords: records,
     };
@@ -1120,6 +1222,8 @@ export function useGithubAgent(settings?: AgentSettings) {
         repoName,
         language: importedData.project?.language || 'Unknown',
         generatedAt: new Date().toISOString(),
+        analysisScope,
+        selectedFiles,
       },
       summary: importedData.project?.summary || '',
       allFiles,
@@ -1581,7 +1685,7 @@ ${JSON.stringify(codeFiles.slice(0, 8000))}
 
       attempts.push(`step3-搜索返回候选(${searchFiles.length}): ${searchFiles.slice(0, 6).join(', ')}${searchFiles.length > 6 ? ' ...' : ''}`);
       if (searchFiles.length) {
-        const hit = await tryFiles('step3-搜索结果校验', searchFiles);
+        const hit = await tryFiles('step3-搜索结果校验', searchFiles, { validateAgainstTree: true });
         if (hit) return { file: hit.file, content: hit.content, line: hit.line, attempts };
       } else {
         attempts.push('step3-搜索无结果');
@@ -2596,7 +2700,299 @@ ${JSON.stringify(params.children)}
     return map[path] || '';
   }, [repoUrl, graphData?.repoUrl]);
 
-  const analyzeRepo = useCallback(async (url: string, token?: string, sourceType: SourceType = 'github') => {
+  const runScopedFilesAnalysis = async (params: {
+    url: string;
+    token?: string;
+    repoName: string;
+    repoLanguage?: string;
+    selectedFiles: string[];
+    codeFiles: string[];
+    ensureActive: () => void;
+  }) => {
+    const { url, token, repoName, repoLanguage, selectedFiles, codeFiles, ensureActive } = params;
+    const analysisFiles = (codeFiles.length ? codeFiles : selectedFiles).slice(0, 30);
+
+    if (!analysisFiles.length) {
+      throw new Error('没有可分析的文件');
+    }
+
+    setStatus('fetching_content');
+    addLog(`正在读取选中的 ${analysisFiles.length} 个文件内容...`, 'info');
+    const contentMap = await fetchContents(url, analysisFiles, token);
+    ensureActive();
+
+    const readableFiles = analysisFiles.filter((file) => String(contentMap[file] || '').trim());
+    if (!readableFiles.length) {
+      throw new Error('选中文件均无法读取或内容为空');
+    }
+
+    setStatus('analyzing_structure');
+    addLog('AI Agent: 正在基于选中文件生成受限调用图...', 'thinking');
+
+    const fallbackLanguage = repoLanguage && repoLanguage !== 'Unknown'
+      ? repoLanguage
+      : detectLanguageFromPaths(readableFiles);
+    const filePayload = buildScopedFilePayload(readableFiles, contentMap);
+    const scopedPrompt = `
+你是代码调用图分析器。用户只希望分析下面选中的文件，不要推断或引用未选中的文件。
+请基于文件内容生成一个受限代码集调用图，重点展示函数、方法、类、组件之间的关键调用关系。
+
+约束：
+1. 所有节点 file 必须来自“选中文件列表”。
+2. 如果跨文件关系证据不足，可以只输出文件内关键节点，不要编造边。
+3. 节点数量控制在 1~80 个，边数量控制在 0~120 条。
+4. label 使用真实函数名、方法名、类名、组件名；若文件没有明确符号，可使用文件名并将 type 设为 file。
+5. shouldDrill: 1 表示后续值得继续手动下钻，0 表示不确定，-1 表示叶子或无需下钻。
+6. 返回严格 JSON。
+
+项目名称：${repoName}
+候选语言：${fallbackLanguage}
+选中文件列表：
+${JSON.stringify(readableFiles)}
+
+文件内容：
+${JSON.stringify(filePayload)}
+
+返回 JSON：
+{
+  "language": "TypeScript",
+  "summary": "这组文件的职责和主要流程概要",
+  "techStack": ["React", "TypeScript"],
+  "nodes": [
+    {
+      "id": "node_1",
+      "label": "handleSubmit",
+      "type": "function|class|file|module",
+      "file": "src/example.ts",
+      "description": "中文职责说明",
+      "importance": "high|medium|low",
+      "shouldDrill": 1
+    }
+  ],
+  "edges": [
+    { "source": "node_1", "target": "node_2", "sourceLabel": "可选", "targetLabel": "可选" }
+  ]
+}
+`;
+
+    const result = await requestJsonFromLlm(scopedPrompt, { label: '选中文件调用图生成' });
+    ensureActive();
+
+    const allowedFiles = new Set(readableFiles);
+    const rawNodes = Array.isArray(result.nodes) ? result.nodes.slice(0, 80) : [];
+    const tempToGraphId = new Map<string, string>();
+    const graphNodeInputs = rawNodes
+      .map((raw: any, index: number) => {
+        const file = sanitizeFilePath(raw?.file);
+        const fallbackFile = readableFiles[0];
+        const normalizedFile = allowedFiles.has(file) ? file : fallbackFile;
+        const label = String(raw?.label || raw?.name || normalizedFile.split('/').pop() || `节点${index + 1}`).trim();
+        if (!label || !normalizedFile) return null;
+        const rawId = String(raw?.id || `node_${index + 1}`).trim();
+        const graphId = makeNodeId(undefined, label, 0);
+        tempToGraphId.set(rawId, graphId);
+        tempToGraphId.set(label, graphId);
+        tempToGraphId.set(`${normalizedFile}#${label}`, graphId);
+        return {
+          rawId,
+          graphId,
+          label,
+          file: normalizedFile,
+          type: String(raw?.type || 'function'),
+          description: String(raw?.description || '选中文件中的关键节点'),
+          importance: String(raw?.importance || 'medium'),
+          drillFlag: normalizeDrillFlag(raw?.shouldDrill),
+        };
+      })
+      .filter(Boolean) as Array<{
+        rawId: string;
+        graphId: string;
+        label: string;
+        file: string;
+        type: string;
+        description: string;
+        importance: string;
+        drillFlag: DrillFlag;
+      }>;
+
+    if (graphNodeInputs.length === 0) {
+      readableFiles.forEach((file, index) => {
+        const label = file.split('/').pop() || `文件${index + 1}`;
+        const graphId = makeNodeId(undefined, label, 0);
+        const rawId = `file_${index + 1}`;
+        tempToGraphId.set(rawId, graphId);
+        graphNodeInputs.push({
+          rawId,
+          graphId,
+          label,
+          file,
+          type: 'file',
+          description: '选中文件，未识别出明确函数调用节点',
+          importance: 'medium',
+          drillFlag: 0,
+        });
+      });
+    }
+
+    const nodeIdSet = new Set(graphNodeInputs.map((node) => node.graphId));
+    const rawEdges = Array.isArray(result.edges) ? result.edges.slice(0, 120) : [];
+    const firstParentByNode = new Map<string, string>();
+    const seenEdges = new Set<string>();
+    const edges: GraphEdge[] = [];
+
+    for (const rawEdge of rawEdges) {
+      const rawSource = String(rawEdge?.source || rawEdge?.sourceId || '').trim();
+      const rawTarget = String(rawEdge?.target || rawEdge?.targetId || '').trim();
+      const sourceFile = sanitizeFilePath(rawEdge?.sourceFile);
+      const targetFile = sanitizeFilePath(rawEdge?.targetFile);
+      const sourceLabel = String(rawEdge?.sourceLabel || '').trim();
+      const targetLabel = String(rawEdge?.targetLabel || '').trim();
+      const source = tempToGraphId.get(rawSource)
+        || (sourceFile && sourceLabel ? tempToGraphId.get(`${sourceFile}#${sourceLabel}`) : undefined)
+        || (sourceLabel ? tempToGraphId.get(sourceLabel) : undefined);
+      const target = tempToGraphId.get(rawTarget)
+        || (targetFile && targetLabel ? tempToGraphId.get(`${targetFile}#${targetLabel}`) : undefined)
+        || (targetLabel ? tempToGraphId.get(targetLabel) : undefined);
+      if (!source || !target || source === target || !nodeIdSet.has(source) || !nodeIdSet.has(target)) continue;
+      const edgeId = `e:${source}->${target}`;
+      if (seenEdges.has(edgeId)) continue;
+      seenEdges.add(edgeId);
+      edges.push({ id: edgeId, source, target });
+      if (!firstParentByNode.has(target)) {
+        firstParentByNode.set(target, source);
+      }
+    }
+
+    const depthByNode = new Map<string, number>();
+    graphNodeInputs.forEach((node) => {
+      if (!firstParentByNode.has(node.graphId)) {
+        depthByNode.set(node.graphId, 0);
+      }
+    });
+
+    let changed = true;
+    let guard = 0;
+    while (changed && guard < graphNodeInputs.length + 2) {
+      changed = false;
+      guard += 1;
+      for (const edge of edges) {
+        const sourceDepth = depthByNode.get(edge.source);
+        if (sourceDepth === undefined) continue;
+        const nextDepth = sourceDepth + 1;
+        const currentDepth = depthByNode.get(edge.target);
+        if (currentDepth === undefined || nextDepth < currentDepth) {
+          depthByNode.set(edge.target, nextDepth);
+          changed = true;
+        }
+      }
+    }
+
+    const nodes: GraphNode[] = graphNodeInputs.map((node) => {
+      const line = findSymbolLineNumber(contentMap[node.file] || '', node.label);
+      return {
+        id: node.graphId,
+        label: node.label,
+        type: normalizeNodeType(node.type),
+        file: node.file,
+        line,
+        importance: normalizeImportance(node.importance),
+        description: node.description,
+        module: '',
+        depth: depthByNode.get(node.graphId) ?? 0,
+        drillFlag: node.drillFlag,
+        callStatus: 'done',
+      };
+    });
+
+    const records: CallChainRecord[] = nodes.map((node) => ({
+      nodeId: node.id,
+      functionName: node.label,
+      file: node.file,
+      line: node.line,
+      depth: node.depth || 0,
+      drillFlag: node.drillFlag ?? 0,
+      parentNodeId: firstParentByNode.get(node.id),
+      status: 'done',
+    }));
+
+    const language = String(result.language || fallbackLanguage || 'Unknown');
+    const summary = String(result.summary || `已基于 ${readableFiles.length} 个选中文件生成受限调用图。`);
+    const techStack = Array.isArray(result.techStack)
+      ? result.techStack.map(String).slice(0, 12)
+      : (language && language !== 'Unknown' ? [language] : []);
+
+    const graph: GraphData = {
+      repoName,
+      repoUrl: url,
+      analysisScope: 'files',
+      selectedFiles,
+      project: {
+        language,
+        techStack,
+        summary,
+      },
+      modules: [],
+      nodes,
+      edges,
+      allFiles: selectedFiles,
+      callChainRecords: records,
+    };
+
+    const panorama: PanoramaDocState = {
+      metadata: {
+        repoUrl: url,
+        repoName,
+        language,
+        generatedAt: new Date().toISOString(),
+        analysisScope: 'files',
+        selectedFiles,
+      },
+      summary,
+      allFiles: selectedFiles,
+      codeFiles,
+      callChain: {
+        maxDepth: maxDrillDepth,
+        entryPoint: readableFiles[0],
+        records,
+        graph: {
+          nodes: nodes.map((node) => ({
+            id: node.id,
+            label: node.label,
+            file: node.file,
+            line: node.line,
+            depth: node.depth,
+            description: node.description,
+            httpMethod: node.httpMethod,
+            httpRoute: node.httpRoute,
+          })),
+          edges: edges.map((edge) => ({ source: edge.source, target: edge.target })),
+        },
+      },
+    };
+
+    panoramaRef.current = panorama;
+    const markdown = buildPanoramaMarkdown(panorama);
+    graphRef.current = { ...graph, panoramaMarkdown: markdown };
+    setGraphData(graphRef.current);
+    setProjectPanoramaMarkdown(markdown);
+
+    addLog(`选中文件调用图生成完成：${nodes.length} 个节点，${edges.length} 条关系`, 'success');
+
+    try {
+      setStatus('generating_graph');
+      addLog('AI Agent: 正在基于选中文件调用图进行模块划分...', 'thinking');
+      await classifyModulesAfterAnalysis();
+      ensureActive();
+    } catch (e: any) {
+      setModuleClassificationFailed(true);
+      addLog(`模块划分失败，保留未分组状态: ${e?.message || '未知错误'}`, 'info');
+    }
+
+    setStatus('complete');
+    addLog('选中文件分析完成', 'success');
+  };
+
+  const analyzeRepo = useCallback(async (url: string, token?: string, sourceType: SourceType = 'github', options?: AnalyzeRepoOptions) => {
     const runId = activeRunIdRef.current + 1;
     activeRunIdRef.current = runId;
     stopRequestedRef.current = false;
@@ -2605,6 +3001,11 @@ ${JSON.stringify(params.children)}
         throw new Error('__ANALYSIS_STOPPED__');
       }
     };
+
+    const analysisScope: AnalysisScope = options?.scope === 'files' ? 'files' : 'project';
+    const requestedSelectedFiles = Array.from(new Set(
+      (options?.selectedFiles || []).map(sanitizeFilePath).filter(Boolean)
+    )).slice(0, 30);
 
     setRepoUrl(url);
     sourceTypeRef.current = sourceType;
@@ -2623,7 +3024,7 @@ ${JSON.stringify(params.children)}
     functionDrillCacheRef.current = {};
     authTokenRef.current = token;
     nodeSeqRef.current = 0;
-    graphRef.current = INITIAL_GRAPH(parseRepoName(url));
+    graphRef.current = INITIAL_GRAPH(parseRepoName(url), analysisScope, requestedSelectedFiles);
     setGraphData(graphRef.current);
 
     addLog(sourceType === 'local' ? `正在验证本地目录: ${url}` : `正在验证仓库地址: ${url}`, 'info');
@@ -2662,14 +3063,32 @@ ${JSON.stringify(params.children)}
           )
         : {};
 
-      const allFiles = treeRes.data.tree.map((f: any) => sanitizeFilePath(f?.path)).filter(Boolean);
-      projectFileSetRef.current = new Set(allFiles);
-      const codeFiles = allFiles.filter((f: string) => {
-        const lower = f.toLowerCase();
-        return CODE_EXTENSIONS.some(ext => lower.endsWith(ext));
-      });
+      const fullAllFiles = treeRes.data.tree.map((f: any) => sanitizeFilePath(f?.path)).filter(Boolean);
+      const fullFileSet = new Set(fullAllFiles);
+      let allFiles = fullAllFiles;
 
-      addLog(`成功获取 ${allFiles.length} 个文件（代码文件 ${codeFiles.length}）`, 'success');
+      if (analysisScope === 'files') {
+        if (requestedSelectedFiles.length === 0) {
+          throw new Error('请至少选择一个文件进行分析');
+        }
+
+        const missingFiles = requestedSelectedFiles.filter((file) => !fullFileSet.has(file));
+        if (missingFiles.length > 0) {
+          throw new Error(`选中文件不存在于当前来源: ${missingFiles.slice(0, 5).join(', ')}`);
+        }
+
+        allFiles = requestedSelectedFiles;
+      }
+
+      projectFileSetRef.current = new Set(allFiles);
+      const codeFiles = allFiles.filter(isCodeFilePath);
+
+      addLog(
+        analysisScope === 'files'
+          ? `已确认 ${allFiles.length} 个选中文件（代码文件 ${codeFiles.length}）`
+          : `成功获取 ${allFiles.length} 个文件（代码文件 ${codeFiles.length}）`,
+        'success'
+      );
 
       panoramaRef.current = {
         metadata: {
@@ -2677,8 +3096,10 @@ ${JSON.stringify(params.children)}
           repoName,
           language: repoMeta.language || 'Unknown',
           generatedAt: new Date().toISOString(),
+          analysisScope,
+          selectedFiles: analysisScope === 'files' ? allFiles : [],
         },
-        summary: '正在分析入口文件与项目结构...',
+        summary: analysisScope === 'files' ? '正在分析选中文件调用关系...' : '正在分析入口文件与项目结构...',
         allFiles,
         codeFiles,
         callChain: {
@@ -2694,15 +3115,32 @@ ${JSON.stringify(params.children)}
         ...(graphRef.current || INITIAL_GRAPH(repoName)),
         repoName,
         repoUrl: url,
+        analysisScope,
+        selectedFiles: analysisScope === 'files' ? allFiles : [],
         allFiles,
         callChainRecords: [],
         project: {
           ...(graphRef.current?.project || INITIAL_GRAPH(repoName).project),
           language: repoMeta.language || 'Unknown',
-          summary: '分析进行中：等待入口识别与逐级下钻结果。',
+          summary: analysisScope === 'files'
+            ? '分析进行中：正在基于选中文件生成受限调用图。'
+            : '分析进行中：等待入口识别与逐级下钻结果。',
         },
       };
       setGraphData(graphRef.current);
+
+      if (analysisScope === 'files') {
+        await runScopedFilesAnalysis({
+          url,
+          token,
+          repoName,
+          repoLanguage: repoMeta.language || 'Unknown',
+          selectedFiles: allFiles,
+          codeFiles,
+          ensureActive,
+        });
+        return;
+      }
 
       setStatus('analyzing_structure');
       addLog('AI Agent: 正在识别主入口文件与入口函数（逐步下钻模式）...', 'thinking');

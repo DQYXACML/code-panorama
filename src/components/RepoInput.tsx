@@ -1,15 +1,17 @@
 import React, { useState } from 'react';
-import { Search, Loader2, Sparkles } from 'lucide-react';
+import { FileSearch, Search, Loader2, Sparkles } from 'lucide-react';
 import { clsx } from 'clsx';
 
 interface RepoInputProps {
   onAnalyze: (url: string) => void;
+  onSelectFiles?: (url: string) => void;
   isLoading: boolean;
+  isPreparingFileScope?: boolean;
   theme: 'light' | 'dark';
   topContent?: React.ReactNode;
 }
 
-export function RepoInput({ onAnalyze, isLoading, theme, topContent }: RepoInputProps) {
+export function RepoInput({ onAnalyze, onSelectFiles, isLoading, isPreparingFileScope = false, theme, topContent }: RepoInputProps) {
   const [url, setUrl] = useState('');
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -68,23 +70,39 @@ export function RepoInput({ onAnalyze, isLoading, theme, topContent }: RepoInput
           )} />
         </div>
 
-        <button
-          type="submit"
-          disabled={isLoading || !url}
-          className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm shadow-lg shadow-amber-900/20 hover:shadow-amber-900/40 transform hover:-translate-y-0.5 active:translate-y-0"
-        >
-          {isLoading ? (
-            <>
-              <Loader2 className="w-5 h-5 animate-spin" />
-              <span className="animate-pulse">正在深度分析仓库...</span>
-            </>
-          ) : (
-            <>
-              生成全景图
-              <Sparkles className="w-4 h-4" />
-            </>
-          )}
-        </button>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button
+            type="submit"
+            disabled={isLoading || isPreparingFileScope || !url}
+            className="py-3.5 px-6 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm shadow-lg shadow-amber-900/20 hover:shadow-amber-900/40 transform hover:-translate-y-0.5 active:translate-y-0"
+          >
+            {isLoading ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin" />
+                <span className="animate-pulse">分析仓库...</span>
+              </>
+            ) : (
+              <>
+                完整项目
+                <Sparkles className="w-4 h-4" />
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectFiles?.(url.trim())}
+            disabled={isLoading || isPreparingFileScope || !url || !onSelectFiles}
+            className={clsx(
+              "py-3.5 px-6 rounded-xl border font-semibold transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm",
+              isDark
+                ? "border-stone-700 bg-stone-900 text-stone-300 hover:bg-stone-800"
+                : "border-amber-200 bg-white text-stone-700 hover:bg-amber-50"
+            )}
+          >
+            {isPreparingFileScope ? <Loader2 className="w-5 h-5 animate-spin" /> : <FileSearch className="w-4 h-4" />}
+            选择文件分析
+          </button>
+        </div>
       </form>
     </div>
   );

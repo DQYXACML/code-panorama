@@ -36,6 +36,8 @@ export interface GraphEdge {
 export interface GraphData {
   repoName?: string;
   repoUrl?: string;
+  analysisScope?: AnalysisScope;
+  selectedFiles?: string[];
   project: ProjectInfo;
   modules: GraphModule[];
   nodes: GraphNode[];
@@ -74,6 +76,8 @@ export interface AiUsageStats {
   outputTokens: number;
   callCount: number;
 }
+
+export type AnalysisScope = 'project' | 'files';
 
 export type AgentStatus =
   | 'idle'

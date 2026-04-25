@@ -2,7 +2,7 @@
 
 Code Panorama 是一个面向代码仓库和本地项目的 AI 全景分析工具。它会扫描项目文件、识别入口、逐级下钻关键函数调用链，并生成可交互的调用图、源码联动视图和可导出的项目全景文档。
 
-开源地址：[https://github.com/xuanyuanzhifeng/code-panorama](https://github.com/xuanyuanzhifeng/code-panorama)
+原始开源地址：[https://github.com/xuanyuanzhifeng/code-panorama](https://github.com/xuanyuanzhifeng/code-panorama)
 
 ![Code Panorama Screenshot](./public/dark.png)
 
@@ -163,7 +163,3 @@ lib/                    文件系统、历史存储、模型调用等服务逻�
 ## 作者与社区
 
 个人网站：[https://www.xuanyuancode.com](https://www.xuanyuancode.com)
-
-欢迎关注微信公众号，获取项目更新和开发内容：
-
-![微信公众号](./public/gzh.jpg)

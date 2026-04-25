@@ -4,12 +4,15 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 export type HistorySourceType = "github" | "local";
+export type HistoryAnalysisScope = "project" | "files";
 
 export type HistoryRecord = {
   id: string;
   name: string;
   sourceType: HistorySourceType;
   source: string;
+  analysisScope?: HistoryAnalysisScope;
+  selectedFiles?: string[];
   createdAt: string;
   language: string;
   techStack: string[];
@@ -37,11 +40,13 @@ function expandHomeDir(input: string) {
   return raw;
 }
 
-const envHistoryDirRaw = String(process.env.HISTORY_DIR || "").trim();
-const envHistoryDir = expandHomeDir(envHistoryDirRaw);
-const HISTORY_DIR = envHistoryDir
-  ? (path.isAbsolute(envHistoryDir) ? envHistoryDir : path.resolve(process.cwd(), envHistoryDir))
-  : path.join(os.homedir(), ".code-panorama-history");
+function getHistoryDir() {
+  const envHistoryDirRaw = String(process.env.HISTORY_DIR || "").trim();
+  const envHistoryDir = expandHomeDir(envHistoryDirRaw);
+  return envHistoryDir
+    ? (path.isAbsolute(envHistoryDir) ? envHistoryDir : path.resolve(process.cwd(), envHistoryDir))
+    : path.join(os.homedir(), ".code-panorama-history");
+}
 
 export function isHistoryUnavailableError(error: unknown) {
   const code = typeof error === "object" && error !== null ? (error as { code?: string }).code : "";
@@ -57,11 +62,11 @@ function safeFileName(input: string) {
 }
 
 async function ensureHistoryDir() {
-  await fs.mkdir(HISTORY_DIR, { recursive: true });
+  await fs.mkdir(getHistoryDir(), { recursive: true });
 }
 
 function toRecordPath(id: string) {
-  return path.join(HISTORY_DIR, `${id}.json`);
+  return path.join(getHistoryDir(), `${id}.json`);
 }
 
 export async function saveHistoryRecord(input: Omit<HistoryRecord, "id" | "createdAt">) {
@@ -74,6 +79,8 @@ export async function saveHistoryRecord(input: Omit<HistoryRecord, "id" | "creat
     ...input,
     id,
     createdAt,
+    analysisScope: input.analysisScope === "files" ? "files" : "project",
+    selectedFiles: Array.isArray(input.selectedFiles) ? input.selectedFiles.map(String).slice(0, 100) : [],
     language: String(input.language || "Unknown"),
     techStack: Array.isArray(input.techStack) ? input.techStack.map(String).slice(0, 20) : [],
     logs: Array.isArray(input.logs) ? input.logs : [],
@@ -84,7 +91,7 @@ export async function saveHistoryRecord(input: Omit<HistoryRecord, "id" | "creat
     },
   };
 
-  await fs.writeFile(path.join(HISTORY_DIR, mdFile), String(record.markdown || ""), "utf8");
+  await fs.writeFile(path.join(getHistoryDir(), mdFile), String(record.markdown || ""), "utf8");
   await fs.writeFile(toRecordPath(id), JSON.stringify({ ...record, mdFile }, null, 2), "utf8");
 
   return { id, createdAt, mdFile };
@@ -92,19 +99,22 @@ export async function saveHistoryRecord(input: Omit<HistoryRecord, "id" | "creat
 
 export async function listHistoryRecords(): Promise<HistoryListItem[]> {
   await ensureHistoryDir();
-  const files = await fs.readdir(HISTORY_DIR);
+  const historyDir = getHistoryDir();
+  const files = await fs.readdir(historyDir);
   const jsonFiles = files.filter((f) => f.endsWith(".json"));
   const items: HistoryListItem[] = [];
 
   for (const file of jsonFiles) {
     try {
-      const raw = await fs.readFile(path.join(HISTORY_DIR, file), "utf8");
+      const raw = await fs.readFile(path.join(historyDir, file), "utf8");
       const parsed = JSON.parse(raw);
       items.push({
         id: String(parsed?.id || "").trim(),
         name: String(parsed?.name || "Unknown Project"),
         sourceType: parsed?.sourceType === "local" ? "local" : "github",
         source: String(parsed?.source || ""),
+        analysisScope: parsed?.analysisScope === "files" ? "files" : "project",
+        selectedFiles: Array.isArray(parsed?.selectedFiles) ? parsed.selectedFiles.map(String).slice(0, 100) : [],
         createdAt: String(parsed?.createdAt || ""),
         language: String(parsed?.language || "Unknown"),
         techStack: Array.isArray(parsed?.techStack) ? parsed.techStack.map(String).slice(0, 20) : [],
@@ -141,7 +151,7 @@ export async function deleteHistoryRecord(id: string) {
 
   if (mdFile) {
     try {
-      await fs.unlink(path.join(HISTORY_DIR, mdFile));
+      await fs.unlink(path.join(getHistoryDir(), mdFile));
     } catch (error: any) {
       if (error?.code !== "ENOENT") {
         throw error;

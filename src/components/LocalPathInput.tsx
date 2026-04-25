@@ -1,15 +1,17 @@
 import React, { useState } from 'react';
-import { FolderOpen, Loader2, Sparkles } from 'lucide-react';
+import { FileSearch, FolderOpen, Loader2, Sparkles } from 'lucide-react';
 import { clsx } from 'clsx';
 
 interface LocalPathInputProps {
   onAnalyze: (path: string) => void;
+  onSelectFiles?: (path: string) => void;
   isLoading: boolean;
+  isPreparingFileScope?: boolean;
   theme: 'light' | 'dark';
   topContent?: React.ReactNode;
 }
 
-export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: LocalPathInputProps) {
+export function LocalPathInput({ onAnalyze, onSelectFiles, isLoading, isPreparingFileScope = false, theme, topContent }: LocalPathInputProps) {
   const [localPath, setLocalPath] = useState('');
   const [isPickingPath, setIsPickingPath] = useState(false);
   const isDark = theme === 'dark';
@@ -33,7 +35,7 @@ export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: Loca
         setLocalPath(String(data.path));
       }
     } catch (error: any) {
-      alert(error?.message || '目录选择失败，请手动输入路径');
+      alert(error?.message || '目录选择失败，可手动输入绝对路径');
     } finally {
       setIsPickingPath(false);
     }
@@ -59,7 +61,7 @@ export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: Loca
         "mb-8 text-sm relative z-10 transition-colors",
         isDark ? "text-stone-400" : "text-stone-500"
       )}>
-        输入本机项目目录绝对路径，AI 将分析该目录代码并生成可视化全景图。
+        选择本机项目目录，或输入绝对路径，AI 将分析该目录代码并生成可视化全景图。
       </p>
 
       <form onSubmit={handleSubmit} className="space-y-5 relative z-10">
@@ -73,7 +75,7 @@ export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: Loca
             type="text"
             value={localPath}
             onChange={(e) => setLocalPath(e.target.value)}
-            placeholder="/Users/you/projects/my-app"
+            placeholder="E:\\projects\\my-app 或 /Users/you/projects/my-app"
             className={clsx(
               "w-full px-4 py-3.5 outline-none text-sm",
               isDark
@@ -101,7 +103,7 @@ export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: Loca
 
         <button
           type="submit"
-          disabled={isLoading || !localPath}
+          disabled={isLoading || isPreparingFileScope || !localPath}
           className="w-full py-3.5 px-6 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm shadow-lg shadow-amber-900/20 hover:shadow-amber-900/40 transform hover:-translate-y-0.5 active:translate-y-0"
         >
           {isLoading ? (
@@ -115,6 +117,20 @@ export function LocalPathInput({ onAnalyze, isLoading, theme, topContent }: Loca
               <Sparkles className="w-4 h-4" />
             </>
           )}
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectFiles?.(localPath.trim())}
+          disabled={isLoading || isPreparingFileScope || !localPath || !onSelectFiles}
+          className={clsx(
+            "w-full py-3.5 px-6 rounded-xl border font-semibold transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed text-sm",
+            isDark
+              ? "border-stone-700 bg-stone-900 text-stone-300 hover:bg-stone-800"
+              : "border-amber-200 bg-white text-stone-700 hover:bg-amber-50"
+          )}
+        >
+          {isPreparingFileScope ? <Loader2 className="w-5 h-5 animate-spin" /> : <FileSearch className="w-4 h-4" />}
+          选择文件分析
         </button>
       </form>
     </div>

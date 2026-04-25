@@ -3,10 +3,11 @@
 import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import { RepoInput } from './components/RepoInput';
 import { LocalPathInput } from './components/LocalPathInput';
+import { FileScopePicker } from './components/FileScopePicker';
 import { AgentLog } from './components/AgentLog';
 import { GraphViewer, GraphViewerRef } from './components/GraphViewer';
 import { useGithubAgent } from './hooks/useGithubAgent';
-import { GraphData, GraphNode, LogEntry, AiUsageStats } from './types';
+import { GraphData, GraphNode, LogEntry, AiUsageStats, AnalysisScope } from './types';
 import {
   Code2,
   Network,
@@ -85,6 +86,7 @@ function parseProjectPanoramaMarkdown(content: string): GraphData | null {
     ?.split('\n')
     .map((line) => line.trim())
     .filter(Boolean) || [];
+  const analysisScope: AnalysisScope = /- 分析范围:\s*选中文件/.test(content) ? 'files' : 'project';
 
   const graphNodes = Array.isArray(callChain?.graph?.nodes) ? callChain.graph.nodes : [];
   const graphEdges = Array.isArray(callChain?.graph?.edges) ? callChain.graph.edges : [];
@@ -146,6 +148,8 @@ function parseProjectPanoramaMarkdown(content: string): GraphData | null {
   return {
     repoName,
     repoUrl,
+    analysisScope,
+    selectedFiles: analysisScope === 'files' ? allFiles : [],
     project: {
       language,
       techStack: language && language !== 'Unknown' ? [language] : [],
@@ -304,6 +308,8 @@ type HistoryListItem = {
   name: string;
   sourceType: 'github' | 'local';
   source: string;
+  analysisScope?: AnalysisScope;
+  selectedFiles?: string[];
   createdAt: string;
   language: string;
   techStack: string[];
@@ -332,6 +338,7 @@ const PANEL_MIN_WIDTH: Record<PanelKey, number> = {
   source: 18,
   panorama: 18,
 };
+const FILE_SCOPE_SELECTION_LIMIT = 30;
 const HISTORY_PAGE_SIZE = 10;
 const HISTORY_STORAGE_KEY = 'code-panorama-history-items';
 
@@ -551,6 +558,12 @@ function App() {
   const [sourceCode, setSourceCode] = useState('');
   const [sourceLoading, setSourceLoading] = useState(false);
   const [sourceError, setSourceError] = useState('');
+  const [isPreparingFileScope, setIsPreparingFileScope] = useState(false);
+  const [fileScopePicker, setFileScopePicker] = useState<{
+    source: string;
+    sourceType: 'github' | 'local';
+    files: string[];
+  } | null>(null);
   const [isAgentFullscreenOpen, setIsAgentFullscreenOpen] = useState(false);
   const [isProjectFilesFullscreenOpen, setIsProjectFilesFullscreenOpen] = useState(false);
   const [isExportingImage, setIsExportingImage] = useState(false);
@@ -763,7 +776,11 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [view, isPanelVisible.source]);
 
-  const handleAnalyze = (url: string, sourceType: 'github' | 'local' = 'github') => {
+  const handleAnalyze = (
+    url: string,
+    sourceType: 'github' | 'local' = 'github',
+    options?: { scope?: AnalysisScope; selectedFiles?: string[] }
+  ) => {
     const githubToken = settings.githubToken.trim();
 
     clearFileCache();
@@ -778,8 +795,72 @@ function App() {
     setSourceError('');
     setLastExportFingerprint(null);
     autoSaveStateRef.current.armed = true;
-    analyzeRepo(url, sourceType === 'github' ? githubToken : undefined, sourceType);
+    analyzeRepo(url, sourceType === 'github' ? githubToken : undefined, sourceType, options);
   };
+
+  const handlePrepareFileScope = useCallback(async (source: string, sourceType: 'github' | 'local') => {
+    const trimmedSource = source.trim();
+    if (!trimmedSource || isPreparingFileScope || isAnalyzing) return;
+    const githubToken = settings.githubToken.trim();
+    const basePayload = sourceType === 'local'
+      ? { path: trimmedSource }
+      : { url: trimmedSource, token: githubToken };
+    const api = sourceType === 'local'
+      ? { validate: '/api/local/validate', tree: '/api/local/tree' }
+      : { validate: '/api/github/validate', tree: '/api/github/tree' };
+
+    setIsPreparingFileScope(true);
+    try {
+      const validateRes = await fetch(api.validate, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(basePayload),
+      });
+      const validateData = await validateRes.json();
+      if (!validateRes.ok || validateData?.valid === false) {
+        throw new Error(validateData?.error || '来源校验失败');
+      }
+
+      const treeRes = await fetch(api.tree, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(basePayload),
+      });
+      const treeData = await treeRes.json();
+      if (!treeRes.ok || !Array.isArray(treeData?.tree)) {
+        throw new Error(treeData?.error || '读取文件列表失败');
+      }
+
+      const files = Array.from(new Set<string>(
+        treeData.tree
+          .map((item: any) => String(item?.path || '').replace(/^\.\//, '').trim())
+          .filter(Boolean)
+      )).sort((a, b) => a.localeCompare(b));
+
+      if (!files.length) {
+        throw new Error('没有可选择的文件');
+      }
+
+      setFileScopePicker({ source: trimmedSource, sourceType, files });
+    } catch (error: any) {
+      alert(error?.message || '准备文件选择失败');
+    } finally {
+      setIsPreparingFileScope(false);
+    }
+  }, [isAnalyzing, isPreparingFileScope, settings.githubToken]);
+
+  const handleConfirmFileScope = useCallback((selectedFiles: string[]) => {
+    if (!fileScopePicker || selectedFiles.length === 0) return;
+    handleAnalyze(fileScopePicker.source, fileScopePicker.sourceType, {
+      scope: 'files',
+      selectedFiles,
+    });
+    setFileScopePicker(null);
+  }, [fileScopePicker]);
+
+  const handleCloseFileScopePicker = useCallback(() => {
+    setFileScopePicker(null);
+  }, []);
 
   const getCurrentExportFingerprint = useCallback(() => {
     if (!projectPanoramaMarkdown) return '';
@@ -987,6 +1068,9 @@ function App() {
 
     const sourceType: 'github' | 'local' = /^https?:\/\//i.test(source) ? 'github' : 'local';
     const name = graphData.repoName || source.split('/').filter(Boolean).pop() || 'project';
+    const analysisScope = graphData.analysisScope === 'files' ? 'files' : 'project';
+    const selectedFiles = Array.isArray(graphData.selectedFiles) ? graphData.selectedFiles : [];
+    const historyKey = `${source}|${analysisScope}|${selectedFiles.join('\n')}`;
 
     const run = async () => {
       try {
@@ -995,6 +1079,8 @@ function App() {
           name,
           sourceType,
           source,
+          analysisScope,
+          selectedFiles,
           createdAt: new Date().toISOString(),
           language: graphData.project?.language || 'Unknown',
           techStack: Array.isArray(graphData.project?.techStack) ? graphData.project.techStack.slice(0, 20) : [],
@@ -1004,7 +1090,11 @@ function App() {
           logs: panelLogs,
           aiUsageStats: mergedAiUsageStats,
         };
-        const existing = readLocalHistoryRecords().filter((record) => record.source !== source);
+        const existing = readLocalHistoryRecords().filter((record) => {
+          const recordScope = record.analysisScope === 'files' ? 'files' : 'project';
+          const recordFiles = Array.isArray(record.selectedFiles) ? record.selectedFiles : [];
+          return `${record.source}|${recordScope}|${recordFiles.join('\n')}` !== historyKey;
+        });
         writeLocalHistoryRecords([nextRecord, ...existing].slice(0, 50));
         autoSaveStateRef.current.lastSavedFingerprint = fingerprint;
         autoSaveStateRef.current.armed = false;
@@ -1465,6 +1555,18 @@ function App() {
     </div>
   ) : null;
 
+  const fileScopePickerModal = fileScopePicker ? (
+    <FileScopePicker
+      source={fileScopePicker.source}
+      sourceType={fileScopePicker.sourceType}
+      files={fileScopePicker.files}
+      maxFiles={FILE_SCOPE_SELECTION_LIMIT}
+      theme={theme}
+      onClose={handleCloseFileScopePicker}
+      onConfirm={handleConfirmFileScope}
+    />
+  ) : null;
+
   const renderTreeNode = (node: TreeNode, depth = 0): React.ReactNode => {
     const isDir = node.kind === 'dir';
     const isOpen = expandedFolders.has(node.path);
@@ -1568,9 +1670,23 @@ function App() {
           <div className="w-full relative">
             <div className="max-w-2xl mx-auto">
               {homeSourceType === 'github' ? (
-                <RepoInput onAnalyze={(url) => handleAnalyze(url, 'github')} isLoading={isAnalyzing} theme={theme} topContent={homeSourceTabs} />
+                <RepoInput
+                  onAnalyze={(url) => handleAnalyze(url, 'github')}
+                  onSelectFiles={(url) => { void handlePrepareFileScope(url, 'github'); }}
+                  isLoading={isAnalyzing}
+                  isPreparingFileScope={isPreparingFileScope}
+                  theme={theme}
+                  topContent={homeSourceTabs}
+                />
               ) : (
-                <LocalPathInput onAnalyze={(path) => handleAnalyze(path, 'local')} isLoading={isAnalyzing} theme={theme} topContent={homeSourceTabs} />
+                <LocalPathInput
+                  onAnalyze={(path) => handleAnalyze(path, 'local')}
+                  onSelectFiles={(path) => { void handlePrepareFileScope(path, 'local'); }}
+                  isLoading={isAnalyzing}
+                  isPreparingFileScope={isPreparingFileScope}
+                  theme={theme}
+                  topContent={homeSourceTabs}
+                />
               )}
 
               <div className="mt-6 flex justify-center">
@@ -1692,6 +1808,15 @@ function App() {
                             <FileCode2 size={10} />
                             {langKey || 'Unknown'}
                           </span>
+                          {item.analysisScope === 'files' ? (
+                            <span className={clsx(
+                              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px]',
+                              theme === 'dark' ? 'bg-amber-500/15 text-amber-300' : 'bg-amber-50 text-amber-700'
+                            )}>
+                              <FileText size={10} />
+                              {(item.selectedFiles || []).length ? `${(item.selectedFiles || []).length} 文件` : '选中文件'}
+                            </span>
+                          ) : null}
                           {techTags.map((tag) => (
                             <span
                               key={`${item.id}_${tag}`}
@@ -1781,6 +1906,7 @@ function App() {
           accept=".json,.md"
           className="hidden"
         />
+        {fileScopePickerModal}
         {settingsModal}
       </div>
     );
@@ -2166,6 +2292,18 @@ function App() {
                      <span className="truncate">{displayRepoUrl}</span>
                    </a>
                  ) : null}
+                 {graphData?.analysisScope === 'files' ? (
+                   <span
+                     className={clsx(
+                       'shrink-0 inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium',
+                       theme === 'dark' ? 'bg-amber-500/15 text-amber-300' : 'bg-amber-50 text-amber-700'
+                     )}
+                     title={(graphData.selectedFiles || []).join('\n')}
+                   >
+                     <FileText size={12} />
+                     已选 {(graphData.selectedFiles || graphData.allFiles || []).length} 个文件
+                   </span>
+                 ) : null}
                </div>
                <div className="flex items-center gap-2">
                     <div className={clsx(
@@ -2474,6 +2612,7 @@ function App() {
         </div>
       )}
 
+      {fileScopePickerModal}
       {settingsModal}
     </div>
   );

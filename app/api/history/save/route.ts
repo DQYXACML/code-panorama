@@ -9,6 +9,8 @@ export async function POST(request: Request) {
     const name = String(body?.name || "").trim();
     const sourceType = body?.sourceType === "local" ? "local" : "github";
     const source = String(body?.source || "").trim();
+    const analysisScope = body?.analysisScope === "files" ? "files" : "project";
+    const selectedFiles = Array.isArray(body?.selectedFiles) ? body.selectedFiles.map(String).slice(0, 100) : [];
     const language = String(body?.language || "Unknown");
     const techStack = Array.isArray(body?.techStack) ? body.techStack.map(String).slice(0, 20) : [];
     const markdown = String(body?.markdown || "");
@@ -24,6 +26,8 @@ export async function POST(request: Request) {
       name,
       sourceType,
       source,
+      analysisScope,
+      selectedFiles,
       language,
       techStack,
       markdown,

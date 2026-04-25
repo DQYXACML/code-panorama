@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import nodePath from "node:path";
 import { toLocalApiErrorResponse } from "@/lib/localApiError";
 import { readJsonBody } from "@/lib/readJsonBody";
 import { collectProjectFiles, detectLanguageFromFileList, resolveLocalRoot } from "@/lib/localSource";
@@ -14,7 +15,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       valid: true,
       data: {
-        full_name: root.split("/").filter(Boolean).pop() || root,
+        full_name: nodePath.basename(root) || root,
         language,
         rootPath: root,
       },
