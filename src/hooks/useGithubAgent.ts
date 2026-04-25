@@ -93,6 +93,11 @@ type FrameworkBridgeStrategy = {
   discover: (ctx: FrameworkBridgeContext) => Promise<FrameworkBridgeChild[]>;
 };
 
+type GithubSourceFileRef = {
+  path: string;
+  sha?: string;
+};
+
 type PanoramaDocState = {
   metadata: {
     repoUrl: string;
@@ -155,6 +160,12 @@ function getEnvInt(name: string, fallback: number, min: number, max: number, ali
 
 const DEFAULT_MAX_DRILL_DEPTH = 2
 const MAX_CHILD_CALLS_PER_FUNCTION = 10
+const MANUAL_DRILL_CHAIN_LIMIT = 3
+const IMPORTANCE_PRIORITY: Record<GraphNode['importance'], number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+}
 
 const INITIAL_GRAPH = (repoName: string): GraphData => ({
   repoName,
@@ -385,6 +396,130 @@ function chooseEntryFunctionName(params: {
   return '__module_entry__';
 }
 
+function isGoLanguage(language: string) {
+  return String(language || '').toLowerCase().includes('go');
+}
+
+function parseGoFunctionReference(fn: string) {
+  const normalized = String(fn || '').trim().replace(/\(\s*\)$/, '');
+  const dotted = normalized.match(/^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/);
+  const baseName = dotted?.[2] || normalized.split('.').filter(Boolean).pop() || normalized;
+  return {
+    normalized,
+    baseName: String(baseName || '').trim(),
+    qualifier: dotted?.[1]?.trim() || '',
+    packageAlias: dotted?.[1]?.trim() || '',
+  };
+}
+
+function extractGoImports(content: string) {
+  const aliasToImportPath: Record<string, string> = {};
+  const singleImportRegex = /^\s*import\s+(?:(\.|_|[A-Za-z_]\w*)\s+)?["`]([^"`]+)["`]/gm;
+  const importBlockRegex = /import\s*\(([\s\S]*?)\)/gm;
+
+  const applyImportLine = (line: string) => {
+    const cleaned = line.replace(/\/\/.*$/, '').trim();
+    if (!cleaned) return;
+    const match = cleaned.match(/^(?:(\.|_|[A-Za-z_]\w*)\s+)?["`]([^"`]+)["`]$/);
+    if (!match) return;
+    const alias = String(match[1] || '').trim();
+    const importPath = String(match[2] || '').trim();
+    const defaultAlias = importPath.split('/').filter(Boolean).pop() || '';
+    const resolvedAlias = alias || defaultAlias;
+    if (!resolvedAlias || resolvedAlias === '.' || resolvedAlias === '_') return;
+    aliasToImportPath[resolvedAlias] = importPath;
+  };
+
+  for (const match of content.matchAll(singleImportRegex)) {
+    applyImportLine(match[0].replace(/^import\s+/, ''));
+  }
+
+  for (const match of content.matchAll(importBlockRegex)) {
+    const block = String(match[1] || '');
+    for (const line of block.split(/\r?\n/)) {
+      applyImportLine(line);
+    }
+  }
+
+  return aliasToImportPath;
+}
+
+function buildImportPathSuffixes(importPath: string) {
+  const parts = String(importPath || '').split('/').map((part) => part.trim()).filter(Boolean);
+  const suffixes: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    suffixes.push(parts.slice(i).join('/'));
+  }
+  return Array.from(new Set(suffixes.filter(Boolean)));
+}
+
+function resolveGoImportCandidateFiles(importPath: string, codeFiles: string[], alias?: string) {
+  const goFiles = Array.from(new Set((codeFiles || []).filter((file) => String(file || '').toLowerCase().endsWith('.go'))));
+  if (!goFiles.length) return [];
+
+  const dirToFiles = new Map<string, string[]>();
+  for (const file of goFiles) {
+    const normalizedFile = sanitizeFilePath(file);
+    const slashIdx = normalizedFile.lastIndexOf('/');
+    const dir = slashIdx >= 0 ? normalizedFile.slice(0, slashIdx) : '';
+    const existing = dirToFiles.get(dir);
+    if (existing) {
+      existing.push(normalizedFile);
+    } else {
+      dirToFiles.set(dir, [normalizedFile]);
+    }
+  }
+
+  const suffixes = buildImportPathSuffixes(importPath);
+  let bestScore = 0;
+  let matched: string[] = [];
+
+  for (const [dir, files] of dirToFiles.entries()) {
+    let score = 0;
+    for (const suffix of suffixes) {
+      if (dir === suffix || dir.endsWith(`/${suffix}`)) {
+        score = Math.max(score, suffix.split('/').filter(Boolean).length);
+      }
+    }
+    if (score <= 0) continue;
+    if (score > bestScore) {
+      bestScore = score;
+      matched = [...files];
+    } else if (score === bestScore) {
+      matched.push(...files);
+    }
+  }
+
+  if (matched.length > 0) {
+    return Array.from(new Set(matched));
+  }
+
+  const normalizedAlias = String(alias || '').trim();
+  if (!normalizedAlias) return [];
+  return goFiles.filter((file) => {
+    const slashIdx = file.lastIndexOf('/');
+    const dir = slashIdx >= 0 ? file.slice(0, slashIdx) : '';
+    return dir === normalizedAlias || dir.endsWith(`/${normalizedAlias}`);
+  });
+}
+
+function buildFunctionSearchQueries(functionName: string, language: string) {
+  const normalized = String(functionName || '').trim().replace(/\(\s*\)$/, '');
+  if (!normalized) return [];
+
+  const queries: string[] = [];
+  if (isGoLanguage(language)) {
+    const goRef = parseGoFunctionReference(normalized);
+    if (goRef.baseName) {
+      queries.push(goRef.baseName);
+      queries.push(`func ${goRef.baseName}`);
+    }
+  }
+
+  queries.push(...functionNameCandidates(normalized));
+  return Array.from(new Set(queries.map((query) => String(query || '').trim()).filter(Boolean)));
+}
+
 function functionNameCandidates(fn: string) {
   const normalized = String(fn || '').trim().replace(/\(\s*\)$/, '');
   if (!normalized) return [];
@@ -409,7 +544,8 @@ function functionRegexes(fn: string) {
     new RegExp(`\\b${escaped}\\s*=\\s*(?:async\\s*)?\\(`),
     new RegExp(`\\b${escaped}\\s*\\([^)]*\\)\\s*\\{`),
     new RegExp(`\\bdef\\s+${escaped}\\b`),
-    new RegExp(`\\bfunc\\s+${escaped}\\b`),
+    new RegExp(`\\bfunc\\s+${escaped}\\s*\\(`),
+    new RegExp(`\\bfunc\\s*\\([^)]*\\)\\s*${escaped}\\s*\\(`),
     new RegExp(`\\bfn\\s+${escaped}\\b`),
     new RegExp(`\\b${escaped}\\s*<-\\s*function\\b`),
   ];
@@ -426,8 +562,8 @@ function extractFunctionSnippet(content: string, fn: string, maxLen = 7000) {
 
   let idx = -1;
   if (fn) {
-    const definitionIdxList = functionRegexes(fn)
-      .map((re) => content.search(re))
+    const definitionIdxList = functionNameCandidates(fn)
+      .flatMap((name) => functionRegexes(name).map((re) => content.search(re)))
       .filter((v) => typeof v === 'number' && v >= 0);
     if (definitionIdxList.length > 0) {
       idx = Math.min(...definitionIdxList);
@@ -506,6 +642,13 @@ export function useGithubAgent(settings?: AgentSettings) {
   const [isReanalyzingModules, setIsReanalyzingModules] = useState(false);
 
   const contentCacheRef = useRef<Record<string, string>>({});
+  const githubFileShaRef = useRef<Record<string, string>>({});
+  const projectFileSetRef = useRef<Set<string>>(new Set());
+  const manualDrillMetaRef = useRef<Record<string, {
+    hasPossibleFile: boolean;
+    order: number;
+    parentFile?: string;
+  }>>({});
   const functionLocateCacheRef = useRef<Record<string, {
     file: string;
     attempts: string[];
@@ -895,7 +1038,11 @@ export function useGithubAgent(settings?: AgentSettings) {
       const sourceType = sourceTypeRef.current;
       const api = apiBySource(sourceType);
       const payload = sourcePayload(sourceType, url, token);
-      const res = await axios.post(api.content, { ...payload, paths: missing });
+      const files: GithubSourceFileRef[] = missing.map((path) => {
+        const sha = sourceType === 'github' ? String(githubFileShaRef.current[path] || '').trim() : '';
+        return sha ? { path, sha } : { path };
+      });
+      const res = await axios.post(api.content, { ...payload, paths: missing, files });
       if (stopRequestedRef.current) {
         throw new Error('__ANALYSIS_STOPPED__');
       }
@@ -942,9 +1089,14 @@ export function useGithubAgent(settings?: AgentSettings) {
   }, [updateGraph, requestJsonFromLlm]);
 
   const hydrateImportedContext = useCallback((importedData: GraphData, markdown?: string) => {
+    githubFileShaRef.current = {};
+    manualDrillMetaRef.current = {};
     const url = importedData.repoUrl || '';
     const repoName = importedData.repoName || parseRepoName(url || importedData.repoName || 'imported');
-    const allFiles = Array.isArray(importedData.allFiles) ? importedData.allFiles : [];
+    const allFiles = Array.isArray(importedData.allFiles)
+      ? importedData.allFiles.map((file) => sanitizeFilePath(file)).filter(Boolean)
+      : [];
+    projectFileSetRef.current = new Set(allFiles);
     const codeFiles = allFiles.filter((f: string) => {
       const lower = String(f || '').toLowerCase();
       return CODE_EXTENSIONS.some(ext => lower.endsWith(ext));
@@ -1185,6 +1337,263 @@ ${JSON.stringify(codeFiles.slice(0, 8000))}
     return { file: '', content: '', line: undefined, attempts, isSystemOrLibraryFunction: false };
   };
 
+  const locateFunctionFileSmart = async (
+    params: {
+      url: string;
+      token?: string;
+      codeFiles: string[];
+      parentFile?: string;
+      parentFunctionName?: string;
+      functionName: string;
+      guessedFile?: string;
+      language: string;
+    }
+  ): Promise<LocateResult> => {
+    const { url, token, codeFiles, parentFile, parentFunctionName, functionName, guessedFile, language } = params;
+    const attempts: string[] = [];
+    const isGo = isGoLanguage(language);
+    const goRef = isGo ? parseGoFunctionReference(functionName) : null;
+    const locateSymbolName = isGo && goRef?.baseName ? goRef.baseName : functionName;
+    const goHint = isGo && goRef && goRef.baseName && goRef.baseName !== goRef.normalized
+      ? `\nGo 裸函数名：${goRef.baseName}\nGo 限定符/包别名：${goRef.packageAlias || goRef.qualifier || '未知'}`
+      : '';
+
+    const normalizeCandidateFiles = (
+      stepLabel: string,
+      candidates: string[],
+      options?: { validateAgainstTree?: boolean }
+    ) => {
+      const sanitized = Array.from(new Set(candidates.map(sanitizeFilePath).filter(Boolean)));
+      if (!sanitized.length) return [];
+      if (!options?.validateAgainstTree || projectFileSetRef.current.size === 0) {
+        return sanitized;
+      }
+
+      const existing = sanitized.filter((file) => projectFileSetRef.current.has(file));
+      const missing = sanitized.filter((file) => !projectFileSetRef.current.has(file));
+      if (missing.length > 0) {
+        const preview = missing.slice(0, 6).join(', ');
+        attempts.push(`${stepLabel}-候选文件不存在于仓库树: ${preview}${missing.length > 6 ? ' ...' : ''}`);
+      }
+      return existing;
+    };
+
+    const aiLocateInCandidates = async (
+      stepLabel: string,
+      candidates: string[],
+      options?: { validateAgainstTree?: boolean }
+    ) => {
+      const sanitized = normalizeCandidateFiles(stepLabel, candidates, options);
+      if (!sanitized.length) {
+        attempts.push(`${stepLabel}-无可供 AI 兜底定位的候选文件`);
+        return null as null | { file: string; content: string; line?: number };
+      }
+
+      const contents = await fetchContents(url, sanitized, token);
+      const payload = sanitized.map((file) => ({
+        file,
+        contentSnippet: extractFunctionSnippet(contents[file] || '', locateSymbolName, 8000),
+      }));
+      attempts.push(`${stepLabel}-提交 AI 兜底定位 (候选 ${sanitized.length} 个)`);
+
+      const prompt = `
+你是代码函数定位助手。请在候选文件中定位目标函数定义所在文件。
+注意：目标函数名可能是限定名（如 TSharkAPI::init 或 fuzzer.DefaultStrategyConfig），但定义处通常只出现裸函数名。
+
+项目语言：${language}
+调用者函数：${parentFunctionName || '未知'}
+调用者文件：${parentFile || '未知'}
+目标函数：${functionName}${goHint}
+候选文件内容（节选）：
+${JSON.stringify(payload)}
+
+严格返回 JSON：
+{
+  "found": true,
+  "file": "候选文件中的一个路径",
+  "methodNameHint": "可选，例如 init",
+  "reason": "一句话说明"
+}
+`;
+      const result = await requestJsonFromLlm(prompt, { label: `函数定位AI兜底: ${functionName}` });
+      const file = sanitizeFilePath(result?.file || '');
+      const methodNameHint = String(result?.methodNameHint || '').trim();
+      const found = result?.found === true && sanitized.includes(file);
+      if (!found || !file) {
+        attempts.push(`${stepLabel}-AI 兜底未命中: ${String(result?.reason || '未返回有效文件')}`);
+        return null;
+      }
+
+      const content = contents[file] || '';
+      const line = findFunctionLineNumber(content, locateSymbolName)
+        ?? (methodNameHint ? findFunctionLineNumber(content, methodNameHint) : undefined);
+      attempts.push(`${stepLabel}-AI 兜底命中: ${file}${line ? `:L${line}` : ''}${result?.reason ? ` (${String(result.reason)})` : ''}`);
+      return { file, content, line };
+    };
+
+    const tryFiles = async (
+      stepLabel: string,
+      candidates: string[],
+      options?: { validateAgainstTree?: boolean }
+    ) => {
+      const sanitized = normalizeCandidateFiles(stepLabel, candidates, options);
+      if (!sanitized.length) {
+        attempts.push(`${stepLabel}-无有效候选文件`);
+        return null as null | { file: string; content: string; line?: number };
+      }
+
+      const preview = sanitized.slice(0, 6).join(', ');
+      attempts.push(`${stepLabel}-候选(${sanitized.length}): ${preview}${sanitized.length > 6 ? ' ...' : ''}`);
+      const contents = await fetchContents(url, sanitized, token);
+      let scanned = 0;
+
+      for (const file of sanitized) {
+        scanned += 1;
+        const content = contents[file] || '';
+        if (!content) continue;
+        if (fileContainsFunctionDefinition(content, locateSymbolName)) {
+          const line = findFunctionLineNumber(content, locateSymbolName);
+          attempts.push(`${stepLabel}-命中: ${file}${line ? `:L${line}` : ''}`);
+          return { file, content, line };
+        }
+      }
+
+      attempts.push(`${stepLabel}-未命中，已扫描 ${scanned} 个文件`);
+      return null;
+    };
+
+    if (guessedFile) {
+      const hit = await tryFiles('step1-猜测文件', [guessedFile], { validateAgainstTree: true });
+      if (hit) return { file: hit.file, content: hit.content, line: hit.line, attempts };
+    }
+
+    if (parentFile) {
+      const sameFileHit = await tryFiles('step1b-同文件回查', [parentFile]);
+      if (sameFileHit) return { file: sameFileHit.file, content: sameFileHit.content, line: sameFileHit.line, attempts };
+    }
+
+    if (isGo && goRef?.packageAlias && parentFile) {
+      const parentFilePath = sanitizeFilePath(parentFile);
+      try {
+        const parentContents = await fetchContents(url, [parentFilePath], token);
+        const parentContent = parentContents[parentFilePath] || '';
+        if (!parentContent) {
+          attempts.push(`step1c-Go导入感知失败: 无法读取父文件 ${parentFilePath}`);
+        } else {
+          const imports = extractGoImports(parentContent);
+          const importPath = imports[goRef.packageAlias];
+          if (!importPath) {
+            attempts.push(`step1c-Go导入感知未命中别名: ${goRef.packageAlias}`);
+          } else {
+            const importCandidates = resolveGoImportCandidateFiles(importPath, codeFiles, goRef.packageAlias);
+            attempts.push(`step1c-Go导入感知候选: alias=${goRef.packageAlias}, import=${importPath}, files=${importCandidates.length}`);
+            if (importCandidates.length > 0) {
+              const hit = await tryFiles('step1c-Go导入目录校验', importCandidates, { validateAgainstTree: true });
+              if (hit) return { file: hit.file, content: hit.content, line: hit.line, attempts };
+            }
+          }
+        }
+      } catch (e: any) {
+        attempts.push(`step1c-Go导入感知异常: ${e?.message || 'unknown error'}`);
+      }
+    }
+
+    attempts.push('step2-AI基于文件列表猜测Top3');
+    const guessPrompt = `
+你是代码定位助手。请根据函数名、调用上下文与项目代码文件列表，猜测该函数定义最可能所在的 3 个文件（仅返回项目内相对路径）。
+如果目标函数看起来是系统函数、标准库函数或第三方库函数，请不要猜测项目文件，直接输出系统/库函数标记。
+
+项目语言：${language}
+调用者函数：${parentFunctionName || '未知'}
+调用者文件：${parentFile || '未知'}
+目标函数：${functionName}${goHint}
+代码文件列表（过滤后）：
+${JSON.stringify(codeFiles.slice(0, 8000))}
+
+返回 JSON：
+{
+  "isSystemOrLibraryFunction": false,
+  "systemOrLibraryReason": "",
+  "systemOrLibraryMarker": "",
+  "candidateFiles": ["path1", "path2", "path3"],
+  "reason": "一句话说明"
+}
+
+当判断为系统函数或库函数时，严格返回：
+{
+  "isSystemOrLibraryFunction": true,
+  "systemOrLibraryReason": "原因",
+  "systemOrLibraryMarker": "__SYSTEM_OR_LIBRARY_FUNCTION__",
+  "candidateFiles": [],
+  "reason": "系统或库函数"
+}
+`;
+    const guess = await requestJsonFromLlm(guessPrompt, { label: `函数定位猜测Top3: ${functionName}` });
+    const isSystemOrLibraryFunction =
+      guess?.isSystemOrLibraryFunction === true
+      || String(guess?.systemOrLibraryMarker || '').trim() === '__SYSTEM_OR_LIBRARY_FUNCTION__';
+    if (isSystemOrLibraryFunction) {
+      attempts.push(`step2-命中系统/库函数标记: ${String(guess?.systemOrLibraryReason || guess?.reason || '无说明')}`);
+      return {
+        file: '',
+        content: '',
+        line: undefined,
+        attempts,
+        isSystemOrLibraryFunction: true,
+        systemOrLibraryReason: String(guess?.systemOrLibraryReason || guess?.reason || '识别为系统/库函数'),
+      };
+    }
+
+    const top3 = Array.isArray(guess.candidateFiles) ? guess.candidateFiles.slice(0, 3) : [];
+    attempts.push(`step2-AI返回候选: ${top3.length ? top3.join(', ') : '空'}${guess?.reason ? ` (原因: ${String(guess.reason)})` : ''}`);
+    if (top3.length) {
+      const hit = await tryFiles('step2-AI猜测Top3校验', top3, { validateAgainstTree: true });
+      if (hit) return { file: hit.file, content: hit.content, line: hit.line, attempts };
+      try {
+        const aiFallbackHit = await aiLocateInCandidates('step2b-AI候选文件内容兜底定位', top3, { validateAgainstTree: true });
+        if (aiFallbackHit) return { file: aiFallbackHit.file, content: aiFallbackHit.content, line: aiFallbackHit.line, attempts };
+      } catch (e: any) {
+        attempts.push(`step2b-AI兜底异常: ${e?.message || 'unknown error'}`);
+      }
+    } else {
+      attempts.push('step2-AI未给出可校验候选文件');
+    }
+
+    attempts.push('step3-源码搜索函数定义');
+    try {
+      const sourceType = sourceTypeRef.current;
+      const api = apiBySource(sourceType);
+      const payload = sourcePayload(sourceType, url, token);
+      const searchQueries = buildFunctionSearchQueries(functionName, language);
+      const searchFiles: string[] = [];
+
+      for (const query of searchQueries) {
+        attempts.push(`step3-搜索查询: ${query}`);
+        const searchRes = await axios.post(api.search, { ...payload, query });
+        const items = Array.isArray(searchRes.data?.items) ? searchRes.data.items : [];
+        for (const item of items) {
+          const path = sanitizeFilePath(item?.path);
+          if (!path || searchFiles.includes(path)) continue;
+          searchFiles.push(path);
+        }
+        if (searchFiles.length >= 8) break;
+      }
+
+      attempts.push(`step3-搜索返回候选(${searchFiles.length}): ${searchFiles.slice(0, 6).join(', ')}${searchFiles.length > 6 ? ' ...' : ''}`);
+      if (searchFiles.length) {
+        const hit = await tryFiles('step3-搜索结果校验', searchFiles);
+        if (hit) return { file: hit.file, content: hit.content, line: hit.line, attempts };
+      } else {
+        attempts.push('step3-搜索无结果');
+      }
+    } catch (e: any) {
+      attempts.push(`step3-搜索异常: ${e?.message || 'unknown error'}`);
+    }
+
+    attempts.push('final-定位失败: 所有步骤均未命中函数定义');
+    return { file: '', content: '', line: undefined, attempts, isSystemOrLibraryFunction: false };
+  };
+
   const analyzeFunctionStep = async (params: {
     language: string;
     filePath: string;
@@ -1320,7 +1729,7 @@ ${snippet}
           };
         }
       } else {
-        located = await locateFunctionFile({
+        located = await locateFunctionFileSmart({
           url,
           token,
           codeFiles,
@@ -1791,7 +2200,7 @@ ${JSON.stringify(params.children)}
     return mapped;
   }, [requestJsonFromLlm]);
 
-  const manualDrillNode = useCallback(async (nodeId: string) => {
+  const manualDrillSingleStep = useCallback(async (nodeId: string) => {
     const currentPanorama = panoramaRef.current;
     const url = repoUrl;
     const token = authTokenRef.current;
@@ -1887,7 +2296,7 @@ ${JSON.stringify(params.children)}
                 drillLog(`命中框架桥接策略[${bridgeResult.strategyId}]: ${manualChain}，已发现 ${bridgeChildren.length} 个业务入口继续分析`),
                 'info'
               );
-              for (const child of bridgeChildren) {
+              bridgeChildren.forEach((child, childIndex) => {
                 const childNodeId = makeNodeId(nodeId, child.name, record.depth + 1);
                 upsertGraphNode({
                   id: childNodeId,
@@ -1915,7 +2324,12 @@ ${JSON.stringify(params.children)}
                   parentNodeId: nodeId,
                   status: 'queued',
                 });
-              }
+                manualDrillMetaRef.current[childNodeId] = {
+                  hasPossibleFile: Boolean(child.possibleFile),
+                  order: childIndex,
+                  parentFile: record.file || undefined,
+                };
+              });
               return;
             }
           } catch (e: any) {
@@ -2008,9 +2422,9 @@ ${JSON.stringify(params.children)}
       }
     }
 
-    for (const child of children) {
+    children.forEach((child, childIndex) => {
       const childName = String(child.name || '').trim();
-      if (!childName) continue;
+      if (!childName) return;
       const childNodeId = makeNodeId(nodeId, childName, record.depth + 1);
       const drillFlag = normalizeDrillFlag(child.shouldDrill);
       const possibleFile = sanitizeFilePath(child.possibleFile) || undefined;
@@ -2041,8 +2455,138 @@ ${JSON.stringify(params.children)}
         parentNodeId: nodeId,
         status: drillFlag === -1 ? 'skipped' : 'queued',
       });
-    }
+      manualDrillMetaRef.current[childNodeId] = {
+        hasPossibleFile: Boolean(possibleFile),
+        order: childIndex,
+        parentFile: located.file || record.file || undefined,
+      };
+    });
   }, [makeNodeId, repoUrl, resolveAndAnalyzeFunctionWithCache, classifyManualDrillChildrenModules]);
+
+  const pickNextManualDrillCandidate = useCallback((parentNodeId: string) => {
+    const currentPanorama = panoramaRef.current;
+    if (!currentPanorama) return null;
+
+    const edges = graphRef.current?.edges || [];
+    const nodes = graphRef.current?.nodes || [];
+    const records = currentPanorama.callChain.records || [];
+    const parentRecord = records.find((r) => r.nodeId === parentNodeId);
+    const childIds = edges.filter((edge) => edge.source === parentNodeId).map((edge) => edge.target);
+    if (!childIds.length) return null;
+
+    const candidates = childIds
+      .map((childId) => {
+        const record = records.find((r) => r.nodeId === childId);
+        const node = nodes.find((n) => n.id === childId);
+        if (!record || !node) return null;
+        const meta = manualDrillMetaRef.current[childId];
+        const hasChildren = edges.some((edge) => edge.source === childId);
+        const parentFile = meta?.parentFile || parentRecord?.file || '';
+        return {
+          nodeId: childId,
+          signature: `${record.functionName}|${record.file || node.file || ''}`,
+          drillFlag: record.drillFlag,
+          hasPossibleFile: meta?.hasPossibleFile === true,
+          importance: node.importance,
+          sameFileAsParent: Boolean(parentFile) && (record.file || node.file || '') === parentFile,
+          order: typeof meta?.order === 'number' ? meta.order : Number.MAX_SAFE_INTEGER,
+          hasChildren,
+        };
+      })
+      .filter((candidate) => candidate && candidate.drillFlag === 1 && !candidate.hasChildren);
+
+    if (!candidates.length) return null;
+
+    candidates.sort((a, b) => {
+      if (a.hasPossibleFile !== b.hasPossibleFile) return a.hasPossibleFile ? -1 : 1;
+      const importanceDiff = (IMPORTANCE_PRIORITY[b.importance] || 0) - (IMPORTANCE_PRIORITY[a.importance] || 0);
+      if (importanceDiff) return importanceDiff;
+      if (a.sameFileAsParent !== b.sameFileAsParent) return a.sameFileAsParent ? 1 : -1;
+      return a.order - b.order;
+    });
+
+    return candidates[0];
+  }, []);
+
+  const manualDrillNode = useCallback(async (nodeId: string) => {
+    const currentPanorama = panoramaRef.current;
+    const url = repoUrl;
+
+    if (!currentPanorama || !url) {
+      addLog('无法继续追踪：当前没有可用的分析上下文', 'error');
+      return;
+    }
+
+    const startRecord = currentPanorama.callChain.records.find((r) => r.nodeId === nodeId);
+    if (!startRecord) {
+      addLog(`无法继续追踪：未找到节点记录 ${nodeId}`, 'error');
+      return;
+    }
+    if ((graphRef.current?.edges || []).some((edge) => edge.source === nodeId)) {
+      addLog(`节点 ${startRecord.functionName} 已存在子节点，无需继续追踪`, 'info');
+      return;
+    }
+
+    const startChain = buildFunctionChainByNodeId(nodeId) || `${startRecord.functionName}()`;
+    addLog(drillLog(`开始连续追踪：${startChain}（最多 ${MANUAL_DRILL_CHAIN_LIMIT} 层）`), 'thinking');
+
+    let currentNodeId = nodeId;
+    let trackedLayers = 0;
+    let stopReason = `达到手动追踪上限（${MANUAL_DRILL_CHAIN_LIMIT} 层）`;
+    const visited = new Set<string>();
+
+    while (trackedLayers < MANUAL_DRILL_CHAIN_LIMIT) {
+      const currentRecordBefore = panoramaRef.current?.callChain.records.find((r) => r.nodeId === currentNodeId);
+      if (!currentRecordBefore) {
+        stopReason = '当前节点记录丢失';
+        break;
+      }
+      visited.add(`${currentRecordBefore.functionName}|${currentRecordBefore.file || ''}`);
+
+      await manualDrillSingleStep(currentNodeId);
+      trackedLayers += 1;
+
+      const currentRecordAfter = panoramaRef.current?.callChain.records.find((r) => r.nodeId === currentNodeId);
+      if (!currentRecordAfter) {
+        stopReason = '当前节点记录丢失';
+        break;
+      }
+      if (currentRecordAfter.status === 'failed') {
+        stopReason = currentRecordAfter.error || '手动下钻失败';
+        break;
+      }
+      if (currentRecordAfter.status === 'skipped') {
+        stopReason = currentRecordAfter.error || '停止继续追踪';
+        break;
+      }
+
+      const nextCandidate = pickNextManualDrillCandidate(currentNodeId);
+      if (!nextCandidate) {
+        stopReason = '本层没有可继续的主链候选';
+        break;
+      }
+      if (visited.has(nextCandidate.signature)) {
+        stopReason = '检测到重复链路，停止继续追踪';
+        break;
+      }
+
+      currentNodeId = nextCandidate.nodeId;
+    }
+
+    const isErrorStop = stopReason.includes('失败') || stopReason.includes('丢失');
+    const isNeutralStop =
+      stopReason.includes('系统/库函数')
+      || stopReason.includes('停止继续追踪')
+      || stopReason.includes('重复链路');
+    const summaryType: LogEntry['type'] =
+      isErrorStop
+        ? 'error'
+        : (isNeutralStop ? 'info' : (trackedLayers > 0 ? 'success' : 'info'));
+    addLog(
+      drillLog(`连续追踪结束：${startChain}（实际追踪 ${trackedLayers} 层，停止原因：${stopReason}）`),
+      summaryType
+    );
+  }, [repoUrl, manualDrillSingleStep, pickNextManualDrillCandidate]);
 
   const loadFileContent = useCallback(async (path: string) => {
     const currentUrl = repoUrl || graphData?.repoUrl || '';
@@ -2072,6 +2616,9 @@ ${JSON.stringify(params.children)}
     setModuleClassificationFailed(false);
     setIsReanalyzingModules(false);
     clearFileCache();
+    githubFileShaRef.current = {};
+    projectFileSetRef.current = new Set();
+    manualDrillMetaRef.current = {};
     functionLocateCacheRef.current = {};
     functionDrillCacheRef.current = {};
     authTokenRef.current = token;
@@ -2103,7 +2650,20 @@ ${JSON.stringify(params.children)}
         throw new Error('获取文件列表失败: 返回数据格式错误');
       }
 
-      const allFiles = treeRes.data.tree.map((f: any) => f.path);
+      githubFileShaRef.current = sourceType === 'github'
+        ? Object.fromEntries(
+            treeRes.data.tree
+              .map((f: any) => {
+                const path = sanitizeFilePath(f?.path);
+                const sha = String(f?.sha || '').trim();
+                return path && sha ? [path, sha] : null;
+              })
+              .filter(Boolean) as Array<[string, string]>
+          )
+        : {};
+
+      const allFiles = treeRes.data.tree.map((f: any) => sanitizeFilePath(f?.path)).filter(Boolean);
+      projectFileSetRef.current = new Set(allFiles);
       const codeFiles = allFiles.filter((f: string) => {
         const lower = f.toLowerCase();
         return CODE_EXTENSIONS.some(ext => lower.endsWith(ext));

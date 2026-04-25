@@ -4,7 +4,7 @@ import axios from "axios";
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = 30001;
 
   app.use(express.json());
 
@@ -45,9 +45,9 @@ async function startServer() {
       res.json({ valid: true, data: response.data });
     } catch (error: any) {
       console.error("GitHub Validation Error:", error.message);
-      res.status(error.response?.status || 500).json({ 
-        valid: false, 
-        error: error.response?.data?.message || "Failed to validate repository" 
+      res.status(error.response?.status || 500).json({
+        valid: false,
+        error: error.response?.data?.message || "Failed to validate repository"
       });
     }
   });
@@ -93,11 +93,11 @@ async function startServer() {
           !path.endsWith(".json") // We might want package.json, but generally code is better
         );
       });
-      
+
       // Special case: always include package.json or similar manifest files
-      const manifestFiles = treeRes.data.tree.filter((item: any) => 
-        item.path.endsWith("package.json") || 
-        item.path.endsWith("go.mod") || 
+      const manifestFiles = treeRes.data.tree.filter((item: any) =>
+        item.path.endsWith("package.json") ||
+        item.path.endsWith("go.mod") ||
         item.path.endsWith("pom.xml") ||
         item.path.endsWith("requirements.txt")
       );
@@ -143,13 +143,13 @@ async function startServer() {
             `/repos/${repoInfo.owner}/${repoInfo.repo}/contents/${encodedPath}`,
             { headers }
           );
-          
+
           if (response.data.content && response.data.encoding === "base64") {
             contents[filePath] = Buffer.from(response.data.content, "base64").toString("utf-8");
           } else {
-             // Fallback or skip
-             contents[filePath] = "";
-             errors[filePath] = "Could not retrieve content or content is too large";
+            // Fallback or skip
+            contents[filePath] = "";
+            errors[filePath] = "Could not retrieve content or content is too large";
           }
         } catch (e) {
           console.error(`Failed to fetch ${filePath}`, e);
@@ -184,7 +184,7 @@ async function startServer() {
       // GitHub Code Search API
       // Query format: "repo:owner/name+query"
       const q = `repo:${repoInfo.owner}/${repoInfo.repo} ${query}`;
-      
+
       const response = await githubApi.get(`/search/code`, {
         headers,
         params: { q, per_page: 5 }
@@ -194,9 +194,9 @@ async function startServer() {
     } catch (error: any) {
       console.error("GitHub Search Error:", error.message);
       // Search API has strict rate limits, handle gracefully
-      res.status(error.response?.status || 500).json({ 
+      res.status(error.response?.status || 500).json({
         error: error.response?.data?.message || "Search failed",
-        items: [] 
+        items: []
       });
     }
   });

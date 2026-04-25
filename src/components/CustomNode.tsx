@@ -119,7 +119,7 @@ const CustomNode = ({ data, id }: NodeProps<CustomNodeType>) => {
             `absolute ${bottomCenterAnchorClass} bottom-0 translate-y-1/2 z-20 rounded-full min-h-5 px-2 py-0.5 nodrag nopan transition-colors shadow-sm cursor-pointer text-[9px] font-medium whitespace-nowrap`,
             isDark ? "bg-stone-800/95 hover:bg-stone-700 text-amber-300 border border-stone-600" : "bg-white border border-stone-200 hover:bg-amber-50 text-amber-700"
           )}
-          title="手动下钻下一层"
+          title="沿当前主链继续追踪（最多 3 层）"
           onClick={(e) => {
             e.stopPropagation();
             data.onManualDrill?.(id);

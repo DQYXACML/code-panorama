@@ -764,20 +764,7 @@ function App() {
   }, [view, isPanelVisible.source]);
 
   const handleAnalyze = (url: string, sourceType: 'github' | 'local' = 'github') => {
-    const llmBaseUrl = settings.llmBaseUrl.trim();
-    const llmModel = settings.llmModel.trim();
-    const llmApiKey = settings.llmApiKey.trim();
     const githubToken = settings.githubToken.trim();
-
-    if (!llmBaseUrl || !llmModel || !llmApiKey) {
-      window.alert('请先在设置中完善 AI 配置后再开始分析。');
-      return;
-    }
-
-    if (sourceType === 'github' && !githubToken) {
-      window.alert('请先在设置中填写 GitHub Token 后再开始分析。');
-      return;
-    }
 
     clearFileCache();
     setImportedLogs(null);
@@ -1217,6 +1204,9 @@ function App() {
               <div className="mt-1">
                 本页面中的全部设置仅保存在当前浏览器本地，包括外观、GitHub 配置、AI 模型配置和分析参数；这些数据不会保存到服务端，也不会同步给其他设备或用户。
               </div>
+              <div className="mt-1">
+                如果服务端已通过 <code className="font-mono">.env</code> 配置 <code className="font-mono">LLM_*</code> 或 <code className="font-mono">GITHUB_TOKEN</code>，对应输入框可以留空；这些服务端环境变量会在请求时生效，但不会回填显示到页面中。
+              </div>
               <a
                 href="https://github.com/xuanyuanzhifeng/code-panorama"
                 target="_blank"
@@ -1283,6 +1273,9 @@ function App() {
                       : 'border-stone-300 bg-white text-stone-700 placeholder:text-stone-400 focus:border-amber-400 focus:ring-amber-200'
                   )}
                 />
+                <div className={clsx('mt-1.5 text-[11px] leading-5', theme === 'dark' ? 'text-stone-400' : 'text-stone-500')}>
+                  公开仓库可留空；如服务端已配置 <code className="font-mono">GITHUB_TOKEN</code> 或 <code className="font-mono">GITHUB_PAT</code>，请求时会自动兜底使用。
+                </div>
               </label>
             </div>
           </section>
@@ -1351,6 +1344,9 @@ function App() {
                   >
                     {showLlmApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
                   </button>
+                </div>
+                <div className={clsx('mt-1.5 text-[11px] leading-5', theme === 'dark' ? 'text-stone-400' : 'text-stone-500')}>
+                  留空时会尝试使用服务端 <code className="font-mono">.env</code> 中的 <code className="font-mono">LLM_API_KEY</code>；为了避免泄露，服务端密钥不会显示在这个输入框里。
                 </div>
               </label>
             </div>
